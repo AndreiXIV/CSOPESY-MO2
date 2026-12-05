@@ -389,7 +389,8 @@ bool declareVariable(Process* p, const string& name, uint16_t value) {
         return writeUint16(p, p->variableAddresses[name], value);
     }
 
-    if (p->variableAddresses.size() >= 32 || p->nextVariableAddress + 2 > 64) return true;
+    unsigned long long tableLimit = min(64ULL, p->memorySize);
+    if (p->variableAddresses.size() >= 32 || p->nextVariableAddress + 2 > tableLimit) return true;
 
     unsigned int address = p->nextVariableAddress;
     p->nextVariableAddress += 2;
@@ -596,7 +597,7 @@ bool parseCustomInstructions(const string& text, vector<Instruction>& instructio
 /* PROCESS CREATION */
 Process* createProcess(const string& name, unsigned long long memorySize,
                        const vector<Instruction>* custom = nullptr) {
-    if (memorySize < 64 || memorySize > 65536 || !isPowerOfTwo(memorySize)) return nullptr;
+    if (memorySize < 2 || memorySize > 65536 || !isPowerOfTwo(memorySize)) return nullptr;
 
     Process* p = new Process;
     p->name = name;
@@ -806,24 +807,29 @@ void cpuCycle() {
     }
 
     for (int c = 0; c < numCpu; c++) {
-        if (cores[c] == nullptr && !readyQueue.empty()) {
-            Process* p = readyQueue.front();
-            readyQueue.pop_front();
+        if (cores[c] != nullptr) continue;
 
-            if (!p->generated) {
-                p->instructions = generateTestInstructions(p->totalLines);
-                p->stack.push_back({&p->instructions, 0, 1});
-                p->generated = true;
-            }
+        auto it = find_if(readyQueue.begin(), readyQueue.end(), [](Process* q) {
+            return q->pageCount <= physicalFrames.size();
+        });
+        if (it == readyQueue.end()) break;   // nothing in the queue can be loaded
 
-            p->state = RUNNING;
-            p->core = c;
-            p->quantumUsed = 0;
-            cores[c] = p;
+        Process* p = *it;
+        readyQueue.erase(it);
 
-            // Demand paging: load the first page when the process gets a CPU worker.
-            ensurePage(p, 0);
+        if (!p->generated) {
+            p->instructions = generateTestInstructions(p->totalLines);
+            p->stack.push_back({&p->instructions, 0, 1});
+            p->generated = true;
         }
+
+        p->state = RUNNING;
+        p->core = c;
+        p->quantumUsed = 0;
+        cores[c] = p;
+
+        // Demand paging: load the first page when the process gets a CPU worker.
+        ensurePage(p, 0);
     }
 
     if (anyActive) activeCpuTicks++;
@@ -838,7 +844,7 @@ void cpuTick() {
         ticksSinceBatch++;
         if (ticksSinceBatch >= batchFreq) {
             unsigned long long memorySize = randomInt(minMemPerProc, maxMemPerProc);
-            memorySize = min(maxOverallMem, memorySize);
+            
             if (!isPowerOfTwo(memorySize)) {
                 unsigned long long rounded = 1;
                 while (rounded < memorySize && rounded <= 65536) rounded <<= 1;
@@ -895,16 +901,22 @@ bool loadConfig(const string& path) {
     }
     if (minIns > maxIns) swap(minIns, maxIns);
 
-    if (!isPowerOfTwo(maxOverallMem) || maxOverallMem < 64 || maxOverallMem > 65536 ||
-        !isPowerOfTwo(memPerFrame) || memPerFrame < 64 || memPerFrame > 65536 ||
-        memPerFrame > maxOverallMem ||
-        !isPowerOfTwo(minMemPerProc) || !isPowerOfTwo(maxMemPerProc) ||
-        minMemPerProc < 64 || maxMemPerProc > 65536 ||
-        minMemPerProc > maxMemPerProc || maxMemPerProc > maxOverallMem) {
-        cout << "Error: invalid memory configuration. Memory values must be powers of two "
-             << "between 64 and 65536 bytes, and frame/process limits must fit overall memory." << endl;
-        return false;
-    }
+    auto bad = [](const string& msg) {
+    cout << "Error: invalid memory configuration: " << msg << endl;
+    return false;
+    };
+
+    if (!isPowerOfTwo(maxOverallMem) || maxOverallMem < 2 || maxOverallMem > 65536)
+        return bad("max-overall-mem = " + to_string(maxOverallMem));
+    if (!isPowerOfTwo(memPerFrame) || memPerFrame < 2 || memPerFrame > maxOverallMem)
+        return bad("mem-per-frame = " + to_string(memPerFrame));
+    if (!isPowerOfTwo(minMemPerProc) || minMemPerProc < 2 || minMemPerProc > 65536)
+        return bad("min-mem-per-proc = " + to_string(minMemPerProc));
+    if (!isPowerOfTwo(maxMemPerProc) || maxMemPerProc < 2 || maxMemPerProc > 65536)
+        return bad("max-mem-per-proc = " + to_string(maxMemPerProc));
+    if (minMemPerProc > maxMemPerProc)
+        return bad("min-mem-per-proc is larger than max-mem-per-proc");
+    
 
     if (maxOverallMem % memPerFrame != 0) {
         cout << "Error: max-overall-mem must be divisible by mem-per-frame." << endl;
